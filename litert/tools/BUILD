@@ -1125,6 +1125,49 @@ cc_binary(
 )
 
 cc_library(
+    name = "apply_quant_overrides",
+    srcs = ["apply_quant_overrides.cc"],
+    hdrs = ["apply_quant_overrides.h"],
+    target_compatible_with = select({
+        "//litert:linux": [],
+        "//litert:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+        "//tflite/schema:schema_utils",
+        "@com_github_nlohmann_json//:json",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_binary(
+    name = "apply_quant_overrides_main",
+    srcs = ["apply_quant_overrides_main.cc"],
+    deps = [
+        ":apply_quant_overrides",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+    ],
+)
+
+cc_test(
+    name = "apply_quant_overrides_test",
+    srcs = ["apply_quant_overrides_test.cc"],
+    deps = [
+        ":apply_quant_overrides",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "dump_ops_util",
     srcs = ["dump_ops_util.cc"],
     hdrs = ["dump_ops_util.h"],
