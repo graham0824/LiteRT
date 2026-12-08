@@ -15,20 +15,16 @@
 #include "litert/tools/apply_quant_overrides.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "litert/cc/litert_macros.h"
-#include "litert/core/util/flatbuffer_tools.h"
+#include "litert/tools/model_io.h"
 #include "nlohmann/json.hpp"  // from @com_github_nlohmann_json
 #include "tflite/schema/schema_utils.h"
 
@@ -272,134 +268,6 @@ Expected<void> PrepareBiases(tflite::ModelT& model,
   return {};
 }
 
-Expected<void> MaterializeBuffers(
-    tflite::ModelT& model, const internal::FlatbufferWrapper& flatbuffer) {
-  const auto bytes = flatbuffer.Buf();
-  auto materialize = [&](std::vector<uint8_t>& data, uint64_t& offset,
-                         uint64_t& size) -> Expected<void> {
-    if (offset == 0) {
-      return {};
-    }
-    if (offset > bytes.Size() || size > bytes.Size() - offset) {
-      return Invalid("Appended data lies outside the model file");
-    }
-    data.assign(bytes.Data() + offset, bytes.Data() + offset + size);
-    offset = 0;
-    size = 0;
-    return {};
-  };
-  for (auto& buffer : model.buffers) {
-    if (!buffer) {
-      return Invalid("Null model buffer");
-    }
-    LITERT_RETURN_IF_ERROR(
-        materialize(buffer->data, buffer->offset, buffer->size));
-  }
-  for (const auto& graph : model.subgraphs) {
-    if (!graph) {
-      return Invalid("Null subgraph");
-    }
-    for (const auto& op : graph->operators) {
-      if (!op || op->opcode_index >= model.operator_codes.size() ||
-          !model.operator_codes[op->opcode_index]) {
-        return Invalid("Invalid operator");
-      }
-      if (model.operator_codes[op->opcode_index]->custom_code ==
-          "DISPATCH_OP") {
-        return Invalid("Apply overrides before compiling DISPATCH_OP assets");
-      }
-      LITERT_RETURN_IF_ERROR(materialize(op->custom_options,
-                                         op->large_custom_options_offset,
-                                         op->large_custom_options_size));
-    }
-  }
-  return {};
-}
-
-Expected<OwningBufferRef<uint8_t>> ReadFile(const std::string& path) {
-  std::error_code error;
-  if (!std::filesystem::is_regular_file(path, error)) {
-    return Error(Status::kErrorFileIO,
-                 "Input path is not a regular file: " + path);
-  }
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  if (!file) {
-    return Error(Status::kErrorFileIO, "Cannot open file: " + path);
-  }
-  const auto size = static_cast<std::streamoff>(file.tellg());
-  if (size < 0 || size > std::numeric_limits<std::streamsize>::max() ||
-      static_cast<uintmax_t>(size) > std::numeric_limits<size_t>::max()) {
-    return Error(Status::kErrorFileIO, "Cannot determine file size: " + path);
-  }
-  OwningBufferRef<uint8_t> bytes(static_cast<size_t>(size));
-  file.seekg(0);
-  file.read(reinterpret_cast<char*>(bytes.Data()),
-            static_cast<std::streamsize>(size));
-  if (!file) {
-    return Error(Status::kErrorFileIO, "Cannot read file: " + path);
-  }
-  return bytes;
-}
-
-Expected<void> WriteAtomically(const std::string& path,
-                               const BufferRef<uint8_t>& bytes) {
-  const std::filesystem::path output(path);
-  const auto prefix =
-      output.filename().string() + ".tmp." +
-      std::to_string(
-          std::chrono::steady_clock::now().time_since_epoch().count());
-  std::filesystem::path temporary;
-  std::error_code error;
-  // Directory creation reserves a separate workspace without relying on a
-  // non-standard exclusive-open flag for std::ofstream.
-  for (int attempt = 0; attempt < 16; ++attempt) {
-    auto candidate =
-        output.parent_path() / (prefix + "." + std::to_string(attempt));
-    if (std::filesystem::create_directory(candidate, error)) {
-      temporary = std::move(candidate);
-      break;
-    }
-    if (error && error != std::errc::file_exists) {
-      return Error(
-          Status::kErrorFileIO,
-          "Cannot create output temporary directory: " + error.message());
-    }
-  }
-  if (temporary.empty()) {
-    return Error(Status::kErrorFileIO,
-                 "Cannot reserve output temporary directory");
-  }
-  struct TemporaryDirectory {
-    std::filesystem::path path;
-    ~TemporaryDirectory() {
-      std::error_code ignored;
-      std::filesystem::remove_all(path, ignored);
-    }
-  } cleanup{temporary};
-
-  const auto temporary_file = temporary / "model.tflite";
-  std::ofstream file(temporary_file, std::ios::binary | std::ios::trunc);
-  if (!file) {
-    return Error(Status::kErrorFileIO, "Cannot open output temporary file");
-  }
-  if (bytes.Size() >
-      static_cast<uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
-    return Error(Status::kErrorFileIO, "Output model is too large to write");
-  }
-  file.write(reinterpret_cast<const char*>(bytes.Data()),
-             static_cast<std::streamsize>(bytes.Size()));
-  file.close();
-  if (!file) {
-    return Error(Status::kErrorFileIO, "Cannot write output temporary file");
-  }
-  std::filesystem::rename(temporary_file, output, error);
-  if (error) {
-    return Error(Status::kErrorFileIO, "Cannot publish output model: " + path +
-                                           ": " + error.message());
-  }
-  return {};
-}
-
 }  // namespace
 
 Expected<QuantEncodingMap> ParseQuantOverrides(absl::string_view text) {
@@ -577,20 +445,9 @@ Expected<QuantOverrideStats> ApplyQuantOverridesToFile(
   LITERT_ASSIGN_OR_RETURN(auto encodings,
                           ParseQuantOverrides(contents.StrView()));
   contents.Reset();
-  LITERT_ASSIGN_OR_RETURN(auto model_bytes, ReadFile(model_path));
-  LITERT_ASSIGN_OR_RETURN(
-      auto flatbuffer,
-      internal::FlatbufferWrapper::CreateFromBuffer(std::move(model_bytes)));
-  auto model = flatbuffer->Unpack();
-  LITERT_RETURN_IF_ERROR(MaterializeBuffers(*model, *flatbuffer));
-  flatbuffer.reset();
+  LITERT_ASSIGN_OR_RETURN(auto model, LoadTfliteModel(model_path));
   LITERT_ASSIGN_OR_RETURN(auto stats, ApplyQuantOverrides(*model, encodings));
-  auto serialized = internal::SerializeFlatbuffer(*model, /*tail_padding=*/128);
-  if (!internal::VerifyFlatbuffer(serialized.Span())) {
-    return Error(Status::kErrorInvalidFlatbuffer,
-                 "Output FlatBuffer verification failed");
-  }
-  LITERT_RETURN_IF_ERROR(WriteAtomically(output_path, serialized));
+  LITERT_RETURN_IF_ERROR(SaveTfliteModel(*model, output_path));
   return stats;
 }
 

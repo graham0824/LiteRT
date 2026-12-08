@@ -1125,9 +1125,9 @@ cc_binary(
 )
 
 cc_library(
-    name = "apply_quant_overrides",
-    srcs = ["apply_quant_overrides.cc"],
-    hdrs = ["apply_quant_overrides.h"],
+    name = "model_io",
+    srcs = ["model_io.cc"],
+    hdrs = ["model_io.h"],
     target_compatible_with = select({
         "//litert:linux": [],
         "//litert:macos": [],
@@ -1138,6 +1138,23 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+    ],
+)
+
+cc_library(
+    name = "apply_quant_overrides",
+    srcs = ["apply_quant_overrides.cc"],
+    hdrs = ["apply_quant_overrides.h"],
+    target_compatible_with = select({
+        "//litert:linux": [],
+        "//litert:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":model_io",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
         "//tflite/schema:schema_fbs",
         "//tflite/schema:schema_utils",
         "@com_github_nlohmann_json//:json",
@@ -1163,6 +1180,48 @@ cc_test(
         ":apply_quant_overrides",
         "//litert/core/util:flatbuffer_tools",
         "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "convert_quant_to_float",
+    srcs = ["convert_quant_to_float.cc"],
+    hdrs = ["convert_quant_to_float.h"],
+    target_compatible_with = select({
+        "//litert:linux": [],
+        "//litert:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":model_io",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/kernels/internal:tensor_utils",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/container:flat_hash_set",
+    ],
+)
+
+cc_binary(
+    name = "convert_quant_to_float_main",
+    srcs = ["convert_quant_to_float_main.cc"],
+    deps = [
+        ":convert_quant_to_float",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+    ],
+)
+
+cc_test(
+    name = "convert_quant_to_float_test",
+    srcs = ["convert_quant_to_float_test.cc"],
+    deps = [
+        ":convert_quant_to_float",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+        "//tflite/schema:schema_utils",
         "@com_google_googletest//:gtest_main",
     ],
 )
