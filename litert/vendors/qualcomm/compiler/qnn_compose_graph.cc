@@ -22,10 +22,13 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "QnnCommon.h"  // from @qairt
@@ -78,6 +81,7 @@
 #include "litert/vendors/qualcomm/core/builders/log_softmax_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/logistic_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/matmul_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/moe_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/onehot_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/pack_op_builder.h"
@@ -164,6 +168,44 @@ void ApplyDetailedOpNames(const litert::compiler::Op& op, int id,
   for (auto& op_wrapper : op_wrappers) {
     op_wrapper.AddPrefixToName(absl::StrCat(op_namespace, "/"));
   }
+}
+
+LiteRtStatus ConvertBlockMappedQuantization(
+    const litert::compiler::Tensor& tensor,
+    const litert::RankedTensorType& type,
+    ::qnn::QuantizeParamsWrapperVariant& quantize_params) {
+  const auto element_type = type.ElementType();
+  if (element_type != litert::ElementType::Int4 &&
+      element_type != litert::ElementType::Int2) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  const auto bitwidth = element_type == litert::ElementType::Int4
+                            ? ::qnn::kQuantBitWidth4
+                            : ::qnn::kQuantBitWidth2;
+  const auto& layout = type.Layout();
+  const auto dims = layout.Dimensions();
+  const auto quant = tensor.BlockWiseQuantization();
+  // The compiler ABI exposes a last-axis block size, not an N-D block shape.
+  // QNN quantization metadata requires known scales and block dimensions.
+  if (dims.empty() || layout.HasStrides() || !quant.scales ||
+      quant.zero_points || quant.block_size <= 0) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  const litert::compiler::Tensor scales_tensor(tensor.Context(), quant.scales);
+  const auto scale_type = scales_tensor.RankedTensorType();
+  if (!scale_type || scale_type->Layout().HasStrides() ||
+      !scales_tensor.IsConstant()) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  const auto scales = scales_tensor.WeightsData<float>();
+  if (!scales) {
+    return scales.Error().Status();
+  }
+  quantize_params.emplace<::qnn::BwBlockMappedQuantizeParamsWrapper>(
+      bitwidth, dims.size(), quant.block_size, *scales,
+      std::vector<int32_t>(scales->size(), 0));
+  return kLiteRtStatusOk;
 }
 
 }  // namespace
@@ -341,8 +383,9 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
       break;
     }
     case kLiteRtQuantizationBlockWise: {
-      LITERT_LOG(LITERT_ERROR, "Unsupported quantization type.");
-      return kLiteRtStatusErrorInvalidArgument;
+      LITERT_RETURN_IF_ERROR(ConvertBlockMappedQuantization(
+          litert_tensor, *ranked_tensor_type, quantize_params));
+      break;
     }
     case kLiteRtQuantizationNone:
     default:
@@ -375,11 +418,26 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
         litert_tensor.HasWeights(),
         ErrorStatusBuilder(kLiteRtStatusErrorInvalidLegalization))
         << "Empty weights for constant tensor.";
+    const auto weights = litert_tensor.Weights().Bytes();
+    if (const auto* block_quant =
+            std::get_if<::qnn::BwBlockMappedQuantizeParamsWrapper>(
+                &quantize_params)) {
+      size_t elements = 1;
+      for (int32_t dim : litert_layout.Dimensions()) {
+        if (dim <= 0 || static_cast<size_t>(dim) >
+                            std::numeric_limits<uint32_t>::max() / elements) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        elements *= dim;
+      }
+      const auto values_per_byte = 8 / block_quant->GetBitwidth();
+      if (weights.size() != (elements - 1) / values_per_byte + 1) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+    }
     auto& res = tensor_pool.CreateStaticTensorWithSuffix(
         qnn_data_type, quantize_params, dimensions, litert_suffix,
-        litert_tensor.Weights().Bytes().size(),
-        reinterpret_cast<const void*>(litert_tensor.Weights().Bytes().data()),
-        false);
+        weights.size(), weights.data(), false);
     tensor_wrapper = &res;
   } else {
     auto& res = tensor_pool.CreateNativeTensorWithSuffix(
@@ -1779,12 +1837,63 @@ LiteRtStatus BuildDetectionPostprocessCustomOp(
                                             op_wrappers);
 }
 
+LiteRtStatus BuildMoeCustomOp(
+    const litert::compiler::Op& op, ::qnn::TensorPool& tensor_pool,
+    const std::vector<::qnn::TensorWrapperRef>& inputs,
+    const std::vector<::qnn::TensorWrapperRef>& outputs,
+    std::vector<::qnn::OpWrapper>& op_wrappers) {
+  if (inputs.size() != 10 || outputs.size() != 1) {
+    return kLiteRtStatusOk;
+  }
+  const auto options = op.CustomOptions();
+  if (!options || options->empty() ||
+      !flexbuffers::VerifyBuffer(options->data(), options->size())) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto root = flexbuffers::GetRoot(options->data(), options->size());
+  if (!root.IsMap()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto attrs = root.AsMap();
+  const auto num_experts = attrs["num_experts"].AsInt64();
+  const auto active_experts = attrs["num_active_experts"].AsInt64();
+  const auto normalized = attrs["renormalized_top_weights"];
+  if (!attrs["num_experts"].IsIntOrUint() ||
+      !attrs["num_active_experts"].IsIntOrUint() || num_experts <= 0 ||
+      num_experts > std::numeric_limits<int32_t>::max() ||
+      active_experts <= 0 || active_experts > num_experts ||
+      !normalized.IsBool() || !normalized.AsBool() ||
+      attrs["weight_type"].AsString().str() != "int4" ||
+      attrs["activation"].AsString().str() != "gelu_tanh" ||
+      attrs["gate_softcap"].AsDouble() != 0.0 ||
+      attrs["up_softcap"].AsDouble() != 0.0) {
+    return kLiteRtStatusOk;
+  }
+
+  // Keep the TFLite ABI intact; the builder reads scales from each bank.
+  const auto operands = op.Inputs();
+  for (int bank : {3, 5, 7}) {
+    if (operands[bank].QTypeId() != kLiteRtQuantizationBlockWise ||
+        operands[bank].BlockWiseQuantization().scales !=
+            operands[bank + 1].Get()) {
+      return kLiteRtStatusOk;
+    }
+  }
+  op_wrappers = ::qnn::BuildMoeSelectOp(
+      tensor_pool,
+      {inputs[0], inputs[1], inputs[2], inputs[3], inputs[5], inputs[7],
+       inputs[9]},
+      outputs, static_cast<int32_t>(num_experts),
+      static_cast<int32_t>(active_experts), normalized.AsBool());
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
                            ::qnn::TensorPool& tensor_pool,
                            std::vector<::qnn::TensorWrapperRef>& input_tensors,
                            std::vector<::qnn::TensorWrapperRef>& output_tensors,
                            std::vector<::qnn::OpWrapper>& op_wrappers,
-                           const ::qnn::CustomOpPackage& custom_op_package) {
+                           const ::qnn::Options& options) {
   // Use tflite custom code as op type in QNN custom op package.
   auto custom_code = litert_op.CustomCode();
   if (!custom_code.HasValue() || custom_code->empty()) {
@@ -1798,7 +1907,14 @@ LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
                                              input_tensors, output_tensors,
                                              op_wrappers);
   }
+  if (*custom_code == "moe" &&
+      (options.GetBackendType() == ::qnn::BackendType::kHtpBackend ||
+       options.GetBackendType() == ::qnn::BackendType::kUndefinedBackend)) {
+    return BuildMoeCustomOp(litert_op, tensor_pool, input_tensors,
+                            output_tensors, op_wrappers);
+  }
 
+  const auto& custom_op_package = options.GetCustomOpPackage();
   if (custom_op_package.name.empty()) {
     LITERT_LOG(LITERT_WARNING,
                "No custom package registered for custom op, won't create QNN "
@@ -1867,7 +1983,7 @@ LiteRtStatus ConvertOp(const ::qnn::Options& options,
   }
   if (op_code == kLiteRtOpCodeTflCustom) {
     return BuildCustomOp(litert_op, tensor_pool, input_tensors, output_tensors,
-                         op_wrappers, options.GetCustomOpPackage());
+                         op_wrappers, options);
   }
   LITERT_LOG(LITERT_ERROR, "%s",
              DescribeUnsupportedOp(op_index, litert_op).c_str());

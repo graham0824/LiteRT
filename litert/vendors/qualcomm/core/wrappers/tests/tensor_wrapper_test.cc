@@ -376,6 +376,22 @@ TEST(TensorWrapperTest, UpdateBitWidthOnUnsupportedQuantTypeTest) {
   EXPECT_FALSE(tensor_wrapper.IsQuantBitwidth(4));
 }
 
+TEST(TensorWrapperTest, IsQuantBitwidthForBlockMappedQuantization) {
+  constexpr std::array<float, 1> kScales{0.25f};
+  constexpr std::array<int32_t, 1> kZeroPoints{0};
+  for (uint32_t bitwidth : {2u, 4u}) {
+    const TensorWrapper tensor{"",
+                               QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_SFIXED_POINT_8,
+                               BwBlockMappedQuantizeParamsWrapper(
+                                   bitwidth, 2, 2, kScales, kZeroPoints),
+                               {1, 2}};
+    EXPECT_EQ(tensor.IsQuantBitwidth(2), bitwidth == 2);
+    EXPECT_EQ(tensor.IsQuantBitwidth(4), bitwidth == 4);
+    EXPECT_FALSE(tensor.IsQuantBitwidth(8));
+  }
+}
+
 TEST(TensorWrapperTest, ConvertFromQuantI16ToQuantU16Test) {
   static constexpr float kScale = 0.0001f;
   static constexpr std::int32_t kZeroPoint = -100;
