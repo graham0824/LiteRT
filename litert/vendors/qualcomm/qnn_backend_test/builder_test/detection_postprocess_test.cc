@@ -3,6 +3,7 @@
 
 #include <array>  // NOLINT
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,53 @@ TEST_P(QnnModelTest, DetectionPostprocessBuildsAndFinalizes) {
 
   ASSERT_EQ(status, kLiteRtStatusOk);
   ASSERT_FALSE(op_wrappers.empty());
+
+  qnn_model_.MoveOpsToGraph(std::move(op_wrappers));
+  ASSERT_TRUE(qnn_model_.Finalize());
+}
+
+// Verifies that a -inf score threshold (as exported by TFLite) still finalizes.
+TEST_P(QnnModelTest, DetectionPostprocessNegativeInfScoreThresholdFinalizes) {
+  static constexpr int kNumAnchors = 6;
+  static constexpr int kNumClasses = 2;
+  static constexpr int kMaxDetections = 3;
+
+  auto custom_opts = BuildCustomOptions(
+      kNumClasses, kMaxDetections,
+      /*score_threshold=*/-std::numeric_limits<float>::infinity(),
+      /*iou_threshold=*/0.6f,
+      /*y_scale=*/10.0f, /*x_scale=*/10.0f,
+      /*h_scale=*/5.0f, /*w_scale=*/5.0f);
+
+  auto& box_encodings = tensor_pool_.CreateInputTensorWithName(
+      "box_encodings", QNN_DATATYPE_FLOAT_32, {},
+      {1, static_cast<uint32_t>(kNumAnchors), 4});
+  auto& class_predictions = tensor_pool_.CreateInputTensorWithName(
+      "class_predictions", QNN_DATATYPE_FLOAT_32, {},
+      {1, static_cast<uint32_t>(kNumAnchors),
+       static_cast<uint32_t>(kNumClasses + 1)});
+  auto& anchors = tensor_pool_.CreateInputTensorWithName(
+      "anchors", QNN_DATATYPE_FLOAT_32, {},
+      {static_cast<uint32_t>(kNumAnchors), 4});
+  auto& out_boxes = tensor_pool_.CreateOutputTensorWithName(
+      "out_boxes", QNN_DATATYPE_FLOAT_32, {}, {1});
+  auto& out_classes = tensor_pool_.CreateOutputTensorWithName(
+      "out_classes", QNN_DATATYPE_FLOAT_32, {}, {1});
+  auto& out_scores = tensor_pool_.CreateOutputTensorWithName(
+      "out_scores", QNN_DATATYPE_FLOAT_32, {}, {1});
+  auto& out_num_det = tensor_pool_.CreateOutputTensorWithName(
+      "out_num_det", QNN_DATATYPE_FLOAT_32, {}, {1});
+
+  std::vector<::qnn::TensorWrapperRef> inputs = {box_encodings,
+                                                 class_predictions, anchors};
+  std::vector<::qnn::TensorWrapperRef> outputs = {out_boxes, out_classes,
+                                                  out_scores, out_num_det};
+  std::vector<::qnn::OpWrapper> op_wrappers;
+
+  ASSERT_EQ(::qnn::BuildDetectionPostprocessOp(
+                {custom_opts.data(), custom_opts.size()}, tensor_pool_,
+                inputs, outputs, op_wrappers),
+            kLiteRtStatusOk);
 
   qnn_model_.MoveOpsToGraph(std::move(op_wrappers));
   ASSERT_TRUE(qnn_model_.Finalize());

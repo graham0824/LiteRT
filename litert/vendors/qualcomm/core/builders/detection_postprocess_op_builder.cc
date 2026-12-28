@@ -3,6 +3,7 @@
 
 #include "litert/vendors/qualcomm/core/builders/detection_postprocess_op_builder.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -129,8 +130,10 @@ LiteRtStatus BuildDetectionPostprocessOp(
   detection_op.AddTensorParam(
       QNN_OP_DETECTION_OUTPUT_PARAM_DELTA_SCALING_FACTORS, delta_tensor);
 
+  // TFLite allows a negative (e.g. -inf) score threshold, which QNN rejects.
   detection_op.AddScalarParam<float>(
-      QNN_OP_DETECTION_OUTPUT_PARAM_CONFIDENCE_THRESHOLD, nms_score_threshold);
+      QNN_OP_DETECTION_OUTPUT_PARAM_CONFIDENCE_THRESHOLD,
+      std::max(nms_score_threshold, 0.0f));
   detection_op.AddScalarParam<float>(
       QNN_OP_DETECTION_OUTPUT_PARAM_IOU_THRESHOLD, nms_iou_threshold);
 
@@ -144,6 +147,17 @@ LiteRtStatus BuildDetectionPostprocessOp(
 
   detection_op.AddScalarParam<std::int32_t>(
       QNN_OP_DETECTION_OUTPUT_PARAM_DETECTION_LIMIT, max_detections);
+
+  // Set the optional params explicitly. The DSP backend fails to finalize the
+  // graph when nms_eta, share_location or use_bg_in_nms are left unset.
+  detection_op.AddScalarParam<float>(QNN_OP_DETECTION_OUTPUT_PARAM_NMS_ETA,
+                                     1.0f);
+  detection_op.AddScalarParam<bool>(
+      QNN_OP_DETECTION_OUTPUT_PARAM_OUTPUT_BACKGROUND, true);
+  detection_op.AddScalarParam<bool>(
+      QNN_OP_DETECTION_OUTPUT_PARAM_SHARE_LOCATION, true);
+  detection_op.AddScalarParam<bool>(
+      QNN_OP_DETECTION_OUTPUT_PARAM_USE_BG_IN_NMS, false);
 
   return kLiteRtStatusOk;
 }
