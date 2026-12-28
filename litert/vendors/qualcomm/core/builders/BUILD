@@ -164,6 +164,25 @@ cc_library(
 )
 
 cc_library(
+    name = "moe_op_builder",
+    srcs = ["moe_op_builder.cc"],
+    hdrs = ["moe_op_builder.h"],
+    deps = [
+        ":elementwise_op_builder",
+        ":fully_connected_op_builder",
+        ":gelu_op_builder",
+        ":reduce_op_builder",
+        ":select_op_builder",
+        "//litert/vendors/qualcomm/core:tensor_pool",
+        "//litert/vendors/qualcomm/core/utils:log",
+        "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
+        "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
+        "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
+        "@qairt//:qnn_lib_headers",
+    ],
+)
+
+cc_library(
     name = "relu_op_builder",
     srcs = ["relu_op_builder.cc"],
     hdrs = ["relu_op_builder.h"],

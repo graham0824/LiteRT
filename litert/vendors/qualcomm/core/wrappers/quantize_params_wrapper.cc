@@ -352,4 +352,61 @@ void BwAxisScaleOffsetQuantizeParamsWrapper::SetAxis(const std::int32_t axis) {
   qnn_quantize_param_.bwAxisScaleOffsetEncoding.axis = axis;
 }
 
+BwBlockMappedQuantizeParamsWrapper::BwBlockMappedQuantizeParamsWrapper(
+    std::uint32_t bitwidth, std::uint32_t rank, std::uint32_t block_size,
+    absl::Span<const float> scales, absl::Span<const std::int32_t> zero_points)
+    : block_sizes_(rank, 1), scale_offsets_(scales.size()) {
+  assert(rank > 0 && block_size > 0);
+  assert(scales.size() == zero_points.size());
+  block_sizes_.back() = block_size;
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scale_offsets_[i] = {scales[i], -zero_points[i]};
+  }
+  encoding_.bitwidth = bitwidth;
+  encoding_.mapping = QNN_QUANTIZATION_ENCODING_MAPPING_STANDARD_SYMMETRIC;
+  encoding_.blockSize = block_sizes_.data();
+  encoding_.scaleOffset = scale_offsets_.data();
+}
+
+bool BwBlockMappedQuantizeParamsWrapper::operator==(
+    const BwBlockMappedQuantizeParamsWrapper& other) const {
+  return GetBitwidth() == other.GetBitwidth() &&
+         block_sizes_ == other.block_sizes_ &&
+         std::equal(
+             scale_offsets_.begin(), scale_offsets_.end(),
+             other.scale_offsets_.begin(), other.scale_offsets_.end(),
+             [](const Qnn_ScaleOffset_t& lhs, const Qnn_ScaleOffset_t& rhs) {
+               return lhs.scale == rhs.scale && lhs.offset == rhs.offset;
+             });
+}
+
+void BwBlockMappedQuantizeParamsWrapper::CloneTo(Qnn_QuantizeParams_t& dst) {
+  // Rebind to this wrapper's storage after a copy or move.
+  encoding_.blockSize = block_sizes_.data();
+  encoding_.scaleOffset = scale_offsets_.data();
+  dst = QNN_QUANTIZE_PARAMS_INIT;
+  dst.encodingDefinition = QNN_DEFINITION_DEFINED;
+  dst.quantizationEncoding = QNN_QUANTIZATION_ENCODING_BW_BLOCK_MAPPED;
+  dst.bwBlockMappedEncoding = &encoding_;
+}
+
+std::vector<float> BwBlockMappedQuantizeParamsWrapper::GetScales() const {
+  std::vector<float> scales;
+  scales.reserve(scale_offsets_.size());
+  for (const auto& param : scale_offsets_) {
+    scales.push_back(param.scale);
+  }
+  return scales;
+}
+
+std::vector<std::int32_t> BwBlockMappedQuantizeParamsWrapper::GetZeroPoints()
+    const {
+  std::vector<std::int32_t> zero_points;
+  zero_points.reserve(scale_offsets_.size());
+  for (const auto& param : scale_offsets_) {
+    zero_points.push_back(-param.offset);
+  }
+  return zero_points;
+}
+
 }  // namespace qnn

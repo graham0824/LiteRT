@@ -376,6 +376,22 @@ TEST(TensorWrapperTest, UpdateBitWidthOnUnsupportedQuantTypeTest) {
   EXPECT_FALSE(tensor_wrapper.IsQuantBitwidth(4));
 }
 
+TEST(TensorWrapperTest, IsQuantBitwidthForBlockMappedQuantization) {
+  constexpr std::array<float, 1> kScales{0.25f};
+  constexpr std::array<int32_t, 1> kZeroPoints{0};
+  for (uint32_t bitwidth : {2u, 4u}) {
+    const TensorWrapper tensor{"",
+                               QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_SFIXED_POINT_8,
+                               BwBlockMappedQuantizeParamsWrapper(
+                                   bitwidth, 2, 2, kScales, kZeroPoints),
+                               {1, 2}};
+    EXPECT_EQ(tensor.IsQuantBitwidth(2), bitwidth == 2);
+    EXPECT_EQ(tensor.IsQuantBitwidth(4), bitwidth == 4);
+    EXPECT_FALSE(tensor.IsQuantBitwidth(8));
+  }
+}
+
 TEST(TensorWrapperTest, ConvertFromQuantI16ToQuantU16Test) {
   static constexpr float kScale = 0.0001f;
   static constexpr std::int32_t kZeroPoint = -100;
@@ -702,6 +718,39 @@ TEST(TensorWrapperDatatypeTest, SFIXED_POINT_4) {
 TEST(TensorWrapperDatatypeTest, SFIXED_POINT_2) {
   RunQnnTensorImplicitCopyTest<std::int8_t, kQuantBitWidth2>(
       QNN_DATATYPE_SFIXED_POINT_8);
+}
+
+TEST(TensorWrapperDatatypeTest, BoundsPackedWeightCopyByUnpackedSize) {
+  constexpr std::uint8_t kPacked = 0x55;
+  for (const auto bitwidth : {kQuantBitWidth2, kQuantBitWidth4}) {
+    const std::uint32_t unpacked_size = 8 / bitwidth;
+    const std::int8_t value = bitwidth == kQuantBitWidth2 ? 1 : 5;
+    const BwScaleOffsetQuantizeParamsWrapper quant(bitwidth, 1.0f, 0);
+    const TensorWrapper short_weights{"",
+                                      QNN_TENSOR_TYPE_APP_WRITE,
+                                      QNN_DATATYPE_SFIXED_POINT_8,
+                                      quant,
+                                      {unpacked_size + 1},
+                                      sizeof(kPacked),
+                                      &kPacked,
+                                      false};
+    ValidateTensor<std::int8_t, true>(
+        short_weights.GetQnnTensor(), QNN_DATATYPE_SFIXED_POINT_8,
+        {unpacked_size + 1}, std::vector<std::int8_t>(unpacked_size, value));
+
+    const TensorWrapper padded_weights{"",
+                                       QNN_TENSOR_TYPE_APP_WRITE,
+                                       QNN_DATATYPE_SFIXED_POINT_8,
+                                       quant,
+                                       {unpacked_size - 1},
+                                       sizeof(kPacked),
+                                       &kPacked,
+                                       false};
+    ValidateTensor<std::int8_t, true>(
+        padded_weights.GetQnnTensor(), QNN_DATATYPE_SFIXED_POINT_8,
+        {unpacked_size - 1},
+        std::vector<std::int8_t>(unpacked_size - 1, value));
+  }
 }
 
 using TensorEqualParams =

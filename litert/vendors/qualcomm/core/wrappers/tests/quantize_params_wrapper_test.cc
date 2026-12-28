@@ -455,5 +455,67 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(std::vector<int32_t>{10, 20},
                                          std::vector<int32_t>{10, 30})));
 
+TEST(BwBlockMappedQuantizeParamsWrapperTest, ExportsMetadataAndGetters) {
+  const std::vector<float> scales{0.25f, 0.5f};
+  const std::vector<int32_t> zero_points{-2, 3};
+  BwBlockMappedQuantizeParamsWrapper wrapper(4, 3, 2, scales, zero_points);
+
+  EXPECT_EQ(wrapper.GetBitwidth(), 4);
+  EXPECT_EQ(wrapper.GetScales(), scales);
+  EXPECT_EQ(wrapper.GetZeroPoints(), zero_points);
+  const auto block_sizes = wrapper.GetBlockSizes();
+  EXPECT_EQ(std::vector<uint32_t>(block_sizes.begin(), block_sizes.end()),
+            (std::vector<uint32_t>{1, 1, 2}));
+
+  Qnn_QuantizeParams_t params = QNN_QUANTIZE_PARAMS_INIT;
+  wrapper.CloneTo(params);
+  EXPECT_EQ(params.encodingDefinition, QNN_DEFINITION_DEFINED);
+  ASSERT_EQ(params.quantizationEncoding,
+            QNN_QUANTIZATION_ENCODING_BW_BLOCK_MAPPED);
+  ASSERT_NE(params.bwBlockMappedEncoding, nullptr);
+  const auto& encoding = *params.bwBlockMappedEncoding;
+  EXPECT_EQ(encoding.bitwidth, 4);
+  EXPECT_EQ(encoding.mapping,
+            QNN_QUANTIZATION_ENCODING_MAPPING_STANDARD_SYMMETRIC);
+  EXPECT_EQ(encoding.blockSize, block_sizes.data());
+  for (size_t i = 0; i < scales.size(); ++i) {
+    EXPECT_FLOAT_EQ(encoding.scaleOffset[i].scale, scales[i]);
+    EXPECT_EQ(encoding.scaleOffset[i].offset, -zero_points[i]);
+  }
+}
+
+TEST(BwBlockMappedQuantizeParamsWrapperTest, CopyAndMoveOwnMetadata) {
+  const std::vector<float> scales{0.25f, 0.5f};
+  const std::vector<int32_t> zero_points{-2, 3};
+  BwBlockMappedQuantizeParamsWrapper original(4, 2, 2, scales, zero_points);
+  BwBlockMappedQuantizeParamsWrapper copy(original);
+  EXPECT_EQ(copy, original);
+  EXPECT_FALSE(original == BwBlockMappedQuantizeParamsWrapper(2, 2, 2, scales,
+                                                              zero_points));
+
+  Qnn_QuantizeParams_t src = QNN_QUANTIZE_PARAMS_INIT;
+  Qnn_QuantizeParams_t dst = QNN_QUANTIZE_PARAMS_INIT;
+  original.CloneTo(src);
+  copy.CloneTo(dst);
+  ASSERT_NE(src.bwBlockMappedEncoding, nullptr);
+  ASSERT_NE(dst.bwBlockMappedEncoding, nullptr);
+  EXPECT_NE(dst.bwBlockMappedEncoding, src.bwBlockMappedEncoding);
+  EXPECT_NE(dst.bwBlockMappedEncoding->blockSize,
+            src.bwBlockMappedEncoding->blockSize);
+  EXPECT_NE(dst.bwBlockMappedEncoding->scaleOffset,
+            src.bwBlockMappedEncoding->scaleOffset);
+
+  BwBlockMappedQuantizeParamsWrapper moved(std::move(copy));
+  Qnn_QuantizeParams_t moved_params = QNN_QUANTIZE_PARAMS_INIT;
+  moved.CloneTo(moved_params);
+  ASSERT_NE(moved_params.bwBlockMappedEncoding, nullptr);
+  EXPECT_NE(moved_params.bwBlockMappedEncoding, dst.bwBlockMappedEncoding);
+  EXPECT_EQ(moved_params.bwBlockMappedEncoding->blockSize[1], 2);
+  EXPECT_FLOAT_EQ(moved_params.bwBlockMappedEncoding->scaleOffset[1].scale,
+                  0.5f);
+  EXPECT_EQ(moved_params.bwBlockMappedEncoding->scaleOffset[1].offset, -3);
+  EXPECT_EQ(moved, original);
+}
+
 }  // namespace
 }  // namespace qnn

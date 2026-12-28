@@ -26,6 +26,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "QnnCommon.h"  // from @qairt
@@ -78,6 +79,7 @@
 #include "litert/vendors/qualcomm/core/builders/log_softmax_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/logistic_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/matmul_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/moe_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/onehot_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/pack_op_builder.h"
@@ -164,6 +166,44 @@ void ApplyDetailedOpNames(const litert::compiler::Op& op, int id,
   for (auto& op_wrapper : op_wrappers) {
     op_wrapper.AddPrefixToName(absl::StrCat(op_namespace, "/"));
   }
+}
+
+LiteRtStatus ConvertBlockMappedQuantization(
+    const litert::compiler::Tensor& tensor,
+    const litert::RankedTensorType& type,
+    ::qnn::QuantizeParamsWrapperVariant& quantize_params) {
+  const auto element_type = type.ElementType();
+  if (element_type != litert::ElementType::Int4 &&
+      element_type != litert::ElementType::Int2) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  const auto bitwidth = element_type == litert::ElementType::Int4
+                            ? ::qnn::kQuantBitWidth4
+                            : ::qnn::kQuantBitWidth2;
+  const auto& layout = type.Layout();
+  const auto dims = layout.Dimensions();
+  const auto quant = tensor.BlockWiseQuantization();
+  // The compiler ABI exposes a last-axis block size, not an N-D block shape.
+  // QNN quantization metadata requires known scales and block dimensions.
+  if (dims.empty() || layout.HasStrides() || !quant.scales ||
+      quant.zero_points || quant.block_size <= 0) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  const litert::compiler::Tensor scales_tensor(tensor.Context(), quant.scales);
+  const auto scale_type = scales_tensor.RankedTensorType();
+  if (!scale_type || scale_type->Layout().HasStrides() ||
+      !scales_tensor.IsConstant()) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  const auto scales = scales_tensor.WeightsData<float>();
+  if (!scales) {
+    return scales.Error().Status();
+  }
+  quantize_params.emplace<::qnn::BwBlockMappedQuantizeParamsWrapper>(
+      bitwidth, dims.size(), quant.block_size, *scales,
+      std::vector<int32_t>(scales->size(), 0));
+  return kLiteRtStatusOk;
 }
 
 }  // namespace
@@ -341,8 +381,9 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
       break;
     }
     case kLiteRtQuantizationBlockWise: {
-      LITERT_LOG(LITERT_ERROR, "Unsupported quantization type.");
-      return kLiteRtStatusErrorInvalidArgument;
+      LITERT_RETURN_IF_ERROR(ConvertBlockMappedQuantization(
+          litert_tensor, *ranked_tensor_type, quantize_params));
+      break;
     }
     case kLiteRtQuantizationNone:
     default:
@@ -1779,6 +1820,48 @@ LiteRtStatus BuildDetectionPostprocessCustomOp(
                                             op_wrappers);
 }
 
+LiteRtStatus BuildMoeCustomOp(
+    const litert::compiler::Op& op, ::qnn::TensorPool& tensor_pool,
+    const std::vector<::qnn::TensorWrapperRef>& inputs,
+    const std::vector<::qnn::TensorWrapperRef>& outputs,
+    std::vector<::qnn::OpWrapper>& op_wrappers) {
+  if (inputs.size() != 10 || outputs.size() != 1) {
+    return kLiteRtStatusOk;
+  }
+  const auto options = op.CustomOptions();
+  if (!options || options->empty() ||
+      !flexbuffers::VerifyBuffer(options->data(), options->size())) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto root = flexbuffers::GetRoot(options->data(), options->size());
+  if (!root.IsMap()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto attrs = root.AsMap();
+  const auto num_experts = attrs["num_experts"];
+  const auto active_experts = attrs["num_active_experts"];
+  if (!num_experts.IsIntOrUint() || !active_experts.IsIntOrUint()) {
+    return kLiteRtStatusOk;
+  }
+
+  // The builder uses the block-wise quantization metadata on weight banks
+  // 3, 5, and 7. Scale operands 4, 6, and 8 remain in the TFLite ABI but
+  // are not used here; partition slicing can clone them separately.
+  const auto operands = op.Inputs();
+  for (int bank : {3, 5, 7}) {
+    const auto& weight = operands[bank];
+    if (weight.QTypeId() != kLiteRtQuantizationBlockWise) {
+      return kLiteRtStatusOk;
+    }
+  }
+  op_wrappers = ::qnn::BuildMoeSelectOp(
+      tensor_pool,
+      {inputs[0], inputs[1], inputs[2], inputs[3], inputs[5], inputs[7],
+       inputs[9]},
+      outputs, num_experts.AsInt32(), active_experts.AsInt32());
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
                            ::qnn::TensorPool& tensor_pool,
                            std::vector<::qnn::TensorWrapperRef>& input_tensors,
@@ -1797,6 +1880,10 @@ LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
     return BuildDetectionPostprocessCustomOp(litert_op, tensor_pool,
                                              input_tensors, output_tensors,
                                              op_wrappers);
+  }
+  if (*custom_code == "moe") {
+    return BuildMoeCustomOp(litert_op, tensor_pool, input_tensors,
+                            output_tensors, op_wrappers);
   }
 
   if (custom_op_package.name.empty()) {

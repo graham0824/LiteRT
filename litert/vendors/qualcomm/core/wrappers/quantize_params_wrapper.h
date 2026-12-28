@@ -168,10 +168,34 @@ class BwAxisScaleOffsetQuantizeParamsWrapper final {
   Qnn_QuantizeParams_t qnn_quantize_param_ = QNN_QUANTIZE_PARAMS_INIT;
 };
 
+class BwBlockMappedQuantizeParamsWrapper final {
+ public:
+  // The block spans only the last axis; preceding block dimensions are 1.
+  BwBlockMappedQuantizeParamsWrapper(
+      std::uint32_t bitwidth, std::uint32_t rank, std::uint32_t block_size,
+      absl::Span<const float> scales,
+      absl::Span<const std::int32_t> zero_points);
+
+  bool operator==(const BwBlockMappedQuantizeParamsWrapper& other) const;
+
+  void CloneTo(Qnn_QuantizeParams_t& dst);
+
+  std::uint32_t GetBitwidth() const { return encoding_.bitwidth; }
+  absl::Span<const std::uint32_t> GetBlockSizes() const { return block_sizes_; }
+  std::vector<float> GetScales() const;
+  std::vector<std::int32_t> GetZeroPoints() const;
+
+ private:
+  std::vector<std::uint32_t> block_sizes_;
+  std::vector<Qnn_ScaleOffset_t> scale_offsets_;
+  Qnn_BwBlockMapped_t encoding_ = QNN_BW_BLOCK_MAPPED_ENCODING_INIT;
+};
+
 using QuantizeParamsWrapperVariant = std::variant<
     UndefinedQuantizeParamsWrapper, ScaleOffsetQuantizeParamsWrapper,
     AxisScaleOffsetQuantizeParamsWrapper,
-    BwAxisScaleOffsetQuantizeParamsWrapper, BwScaleOffsetQuantizeParamsWrapper>;
+    BwAxisScaleOffsetQuantizeParamsWrapper, BwScaleOffsetQuantizeParamsWrapper,
+    BwBlockMappedQuantizeParamsWrapper>;
 
 }  // namespace qnn
 

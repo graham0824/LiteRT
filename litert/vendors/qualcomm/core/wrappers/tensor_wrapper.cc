@@ -99,11 +99,11 @@ TensorWrapper::TensorWrapper(
     QNN_LOG_DEBUG("4-bit Qunat, converting data to 8-bit for QNN.");
     auto int8_data = UnpackInt4Data(data, bytes);
     // Set copy_data to true to prevent loss of int8_data.
-    SetDataBy(GetTensorBytes(), int8_data.data(), true);
+    SetDataBy(int8_data.size(), int8_data.data(), true);
   } else if (IsQuantBitwidth(kQuantBitWidth2)) {
     QNN_LOG_DEBUG("2-bit Qunat, converting data to 8-bit for QNN.");
     auto int8_data = UnpackInt2Data(data, bytes);
-    SetDataBy(GetTensorBytes(), int8_data.data(), true);
+    SetDataBy(int8_data.size(), int8_data.data(), true);
   } else {
     SetDataBy(bytes, data, copy_data);
   }
@@ -246,17 +246,18 @@ bool TensorWrapper::IsPerTensorQuantWithOffsetDiff(
   return false;
 }
 
-void TensorWrapper::SetDataBy(std::uint32_t bytes, const void* data,
-                              bool copy_data) {
-  if (bytes != GetTensorBytes()) {
-    QNN_LOG_WARNING(
-        "Bytes: %d != GetTensorBytes(): %d, use GetTensorBytes() instead.",
-        bytes, GetTensorBytes());
-    bytes = GetTensorBytes();
+void TensorWrapper::SetDataBy(size_t bytes, const void* data, bool copy_data) {
+  const size_t expected_bytes = GetTensorBytes();
+  if (bytes != expected_bytes) {
+    QNN_LOG_WARNING("Tensor data has %zu bytes, expected %zu. Using %zu bytes.",
+                    bytes, expected_bytes, std::min(bytes, expected_bytes));
+    bytes = std::min(bytes, expected_bytes);
   }
   if (copy_data) {
     owned_data_.resize(bytes);
-    std::memcpy(owned_data_.data(), reinterpret_cast<const char*>(data), bytes);
+    if (bytes != 0) {
+      std::memcpy(owned_data_.data(), data, bytes);
+    }
     qnn_tensor_.v2.clientBuf.dataSize = owned_data_.size();
     qnn_tensor_.v2.clientBuf.data = owned_data_.data();
   } else {
@@ -334,6 +335,10 @@ bool TensorWrapper::IsQuantBitwidth(std::uint32_t bitwidth) const {
 
   } else if (const auto* wrapper =
                  std::get_if<BwAxisScaleOffsetQuantizeParamsWrapper>(
+                     &quantize_params_)) {
+    return wrapper->GetBitwidth() == bitwidth;
+  } else if (const auto* wrapper =
+                 std::get_if<BwBlockMappedQuantizeParamsWrapper>(
                      &quantize_params_)) {
     return wrapper->GetBitwidth() == bitwidth;
   }

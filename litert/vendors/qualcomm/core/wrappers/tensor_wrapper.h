@@ -194,7 +194,7 @@ class TensorWrapper final {
   void ConvertFromQuantI16ToQuantU16();
 
  private:
-  void SetDataBy(std::uint32_t bytes, const void* data, bool copy_data);
+  void SetDataBy(size_t bytes, const void* data, bool copy_data);
 
   void SetDataType(Qnn_DataType_t data_type) {
     qnn_tensor_.v2.dataType = data_type;
