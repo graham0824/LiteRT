@@ -38,6 +38,7 @@ target_sources(qnn_builders
         logistic_op_builder.cc
         onehot_op_builder.cc
         matmul_op_builder.cc
+        moe_op_builder.cc
         op_builder.cc
         pack_op_builder.cc
         pad_op_builder.cc

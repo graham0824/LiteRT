@@ -35,6 +35,7 @@
 #include "QnnCommon.h"  // from @qairt
 #include "QnnContext.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
+#include "QnnOpPackage.h"  // from @qairt
 #include "QnnProfile.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
 #include "System/QnnSystemCommon.h"  // from @qairt
@@ -481,6 +482,17 @@ LiteRtStatus QnnManager::ValidateOp(::qnn::QnnBackend& qnn_backend,
   if (Qnn_ErrorHandle_t error = Api()->backendValidateOpConfig(
           qnn_backend.GetBackendHandle(), op_config);
       QNN_SUCCESS != error) {
+#ifdef QNN_ARRAYOF_INIT
+    if (options_.GetBackendType() == ::qnn::BackendType::kHtpBackend &&
+        error == QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE &&
+        op.IsOpCode(::qnn::QnnOpCode::kConv2d) && op.GetInputCount() >= 2 &&
+        op.GetInputTensor(1).GetQnnTensor().v2.quantizeParams
+                .quantizationEncoding == QNN_QUANTIZATION_ENCODING_ARRAY_OF) {
+      LITERT_LOG(LITERT_INFO,
+                 "Deferring ARRAY_OF Conv2d validation to HTP graph compilation.");
+      return kLiteRtStatusOk;
+    }
+#endif
     // Detailed message on the failure path only: which op failed, the QNN
     // error code, and every operand's dtype / dims / quantization kind.
     LITERT_LOG(

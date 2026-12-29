@@ -1824,7 +1824,7 @@ LiteRtStatus BuildMoeCustomOp(
     const litert::compiler::Op& op, ::qnn::TensorPool& tensor_pool,
     const std::vector<::qnn::TensorWrapperRef>& inputs,
     const std::vector<::qnn::TensorWrapperRef>& outputs,
-    std::vector<::qnn::OpWrapper>& op_wrappers) {
+    std::vector<::qnn::OpWrapper>& op_wrappers, bool use_weight_mux) {
   if (inputs.size() != 10 || outputs.size() != 1) {
     return kLiteRtStatusOk;
   }
@@ -1854,7 +1854,9 @@ LiteRtStatus BuildMoeCustomOp(
       return kLiteRtStatusOk;
     }
   }
-  op_wrappers = ::qnn::BuildMoeSelectOp(
+  const auto builder = use_weight_mux ? ::qnn::BuildMoeMuxOp
+                                      : ::qnn::BuildMoeSelectOp;
+  op_wrappers = builder(
       tensor_pool,
       {inputs[0], inputs[1], inputs[2], inputs[3], inputs[5], inputs[7],
        inputs[9]},
@@ -1867,7 +1869,8 @@ LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
                            std::vector<::qnn::TensorWrapperRef>& input_tensors,
                            std::vector<::qnn::TensorWrapperRef>& output_tensors,
                            std::vector<::qnn::OpWrapper>& op_wrappers,
-                           const ::qnn::CustomOpPackage& custom_op_package) {
+                           const ::qnn::CustomOpPackage& custom_op_package,
+                           bool use_weight_mux) {
   // Use tflite custom code as op type in QNN custom op package.
   auto custom_code = litert_op.CustomCode();
   if (!custom_code.HasValue() || custom_code->empty()) {
@@ -1883,7 +1886,7 @@ LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
   }
   if (*custom_code == "moe") {
     return BuildMoeCustomOp(litert_op, tensor_pool, input_tensors,
-                            output_tensors, op_wrappers);
+                            output_tensors, op_wrappers, use_weight_mux);
   }
 
   if (custom_op_package.name.empty()) {
@@ -1953,8 +1956,17 @@ LiteRtStatus ConvertOp(const ::qnn::Options& options,
                              options.GetBackendType());
   }
   if (op_code == kLiteRtOpCodeTflCustom) {
+    bool use_weight_mux = false;
+    for (absl::string_view token :
+         absl::StrSplit(options.GetGraphTransform(), ',')) {
+      token = absl::StripAsciiWhitespace(token);
+      if (token == "moe_mux" || token == "-moe_mux") {
+        use_weight_mux = token == "moe_mux";
+      }
+    }
     return BuildCustomOp(litert_op, tensor_pool, input_tensors, output_tensors,
-                         op_wrappers, options.GetCustomOpPackage());
+                         op_wrappers, options.GetCustomOpPackage(),
+                         use_weight_mux);
   }
   LITERT_LOG(LITERT_ERROR, "%s",
              DescribeUnsupportedOp(op_index, litert_op).c_str());

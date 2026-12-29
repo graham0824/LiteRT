@@ -22,6 +22,13 @@ std::vector<OpWrapper> BuildMoeSelectOp(
     const std::vector<TensorWrapperRef>& outputs, std::int32_t num_experts,
     std::int32_t num_active_experts);
 
+// Same inputs and outputs as BuildMoeSelectOp, for a single routed token.
+// Each top-k slot selects one packed FP16 expert and runs its three MatMuls.
+std::vector<OpWrapper> BuildMoeMuxOp(
+    TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
+    const std::vector<TensorWrapperRef>& outputs, std::int32_t num_experts,
+    std::int32_t num_active_experts);
+
 }  // namespace qnn
 
 #endif  // ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_BUILDERS_MOE_OP_BUILDER_H_

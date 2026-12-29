@@ -409,4 +409,31 @@ std::vector<std::int32_t> BwBlockMappedQuantizeParamsWrapper::GetZeroPoints()
   return zero_points;
 }
 
+#ifdef QNN_ARRAYOF_INIT
+ArrayOfQuantizeParamsWrapper::ArrayOfQuantizeParamsWrapper(
+    Qnn_QuantizationEncoding_t encoding, Qnn_Tensor_t& index,
+    std::vector<Qnn_QuantizeParams_t*> elements)
+    : elements_(std::move(elements)) {
+  encoding_.quantizationEncoding = encoding;
+  encoding_.numElements = elements_.size();
+  encoding_.indexTensor = &index;
+}
+
+bool ArrayOfQuantizeParamsWrapper::operator==(
+    const ArrayOfQuantizeParamsWrapper& other) const {
+  return encoding_.quantizationEncoding ==
+             other.encoding_.quantizationEncoding &&
+         encoding_.indexTensor == other.encoding_.indexTensor &&
+         elements_ == other.elements_;
+}
+
+void ArrayOfQuantizeParamsWrapper::CloneTo(Qnn_QuantizeParams_t& dst) {
+  encoding_.vectorElements = elements_.data();
+  dst = QNN_QUANTIZE_PARAMS_INIT;
+  dst.encodingDefinition = QNN_DEFINITION_DEFINED;
+  dst.quantizationEncoding = QNN_QUANTIZATION_ENCODING_ARRAY_OF;
+  dst.arrayOfEncoding = &encoding_;
+}
+#endif
+
 }  // namespace qnn

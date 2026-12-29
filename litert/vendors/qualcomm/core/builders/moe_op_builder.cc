@@ -4,19 +4,27 @@
 #include "litert/vendors/qualcomm/core/builders/moe_op_builder.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "QnnOpDef.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "litert/vendors/qualcomm/core/builders/cast_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/elementwise_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/embedding_lookup_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/fully_connected_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/gelu_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/reduce_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/reshape_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/select_op_builder.h"
+#include "litert/vendors/qualcomm/core/op_code.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
 #include "litert/vendors/qualcomm/core/utils/log.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
@@ -89,10 +97,111 @@ std::vector<TensorWrapperRef> SplitExpertWeights(TensorPool& tensor_pool,
   return weights;
 }
 
-}  // namespace
+#if defined(QNN_OP_ELEMENT_WISE_MUX) && defined(QNN_ARRAYOF_INIT)
+std::vector<TensorWrapperRef> SplitConvExpertWeights(TensorPool& tensor_pool,
+                                                   const TensorWrapper& bank) {
+  const auto* quant =
+      std::get_if<BwBlockMappedQuantizeParamsWrapper>(&bank.GetQuantParams());
+  if (!quant || quant->GetBitwidth() != 4) {
+    QNN_LOG_ERROR("MoE weight bank '%s' requires 4-bit block quantization.",
+                  bank.GetName().c_str());
+    return {};
+  }
 
-std::vector<OpWrapper> BuildMoeSelectOp(
-    TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
+  const auto blocks = quant->GetBlockSizes();
+  const auto& dims = bank.GetDimensions();
+  const std::uint32_t rows = dims[0], experts = dims[1], columns = dims[3];
+  if (blocks.size() != 4 || blocks.back() != columns) {
+    QNN_LOG_ERROR(
+        "MoE weight bank '%s' needs rank-4 block metadata and one block per "
+        "row (%u columns) to convert to per-channel quantization.",
+        bank.GetName().c_str(), columns);
+    return {};
+  }
+  const auto data = bank.GetTensorData<std::int8_t>();
+  if (!data) {
+    return {};
+  }
+  const auto scales = quant->GetScales();
+  const auto scale_count = static_cast<size_t>(rows) * experts;
+  if (scales.size() != scale_count) {
+    QNN_LOG_ERROR("MoE weight bank '%s' expects %zu scales but got %zu.",
+                  bank.GetName().c_str(), scale_count, scales.size());
+    return {};
+  }
+  const auto zero_points = quant->GetZeroPoints();
+
+  std::vector<TensorWrapperRef> weights;
+  weights.reserve(experts);
+  std::vector<float> channel_scales(rows);
+  std::vector<std::int32_t> channel_zero_points(rows);
+  const size_t elements = static_cast<size_t>(rows) * columns;
+  std::vector<std::uint8_t> packed((elements + 1) / 2);
+  for (std::uint32_t expert = 0; expert < experts; ++expert) {
+    for (std::uint32_t row = 0; row < rows; ++row) {
+      const size_t bank_row = static_cast<size_t>(row) * experts + expert;
+      channel_scales[row] = scales[bank_row];
+      channel_zero_points[row] = zero_points[bank_row];
+      for (std::uint32_t column = 0; column < columns; ++column) {
+        const size_t index = static_cast<size_t>(column) * rows + row;
+        const auto nibble = (*data)[bank_row * columns + column] & 0xf;
+        const auto shift = (index % 2) * 4;
+        packed[index / 2] = (packed[index / 2] & ~(0xf << shift)) |
+                            (nibble << shift);
+      }
+    }
+    weights.emplace_back(tensor_pool.CreateStaticTensor(
+        QNN_DATATYPE_SFIXED_POINT_8,
+        BwAxisScaleOffsetQuantizeParamsWrapper(4, 3, channel_scales,
+                                              channel_zero_points),
+        {1, 1, columns, rows}, packed.size(), packed.data()));
+  }
+  return weights;
+}
+
+TensorWrapper& MuxExpertWeight(TensorPool& tensor_pool,
+                               std::vector<OpWrapper>& ops,
+                               TensorWrapper& expert_id,
+                               const std::vector<TensorWrapperRef>& weights) {
+  std::vector<Qnn_QuantizeParams_t*> encodings;
+  encodings.reserve(weights.size());
+  for (auto expert_weight : weights) {
+    encodings.push_back(&expert_weight.get().GetQnnTensor().v2.quantizeParams);
+  }
+  auto& weight = tensor_pool.CloneNativeTensorFrom(
+      weights.front(), ArrayOfQuantizeParamsWrapper(
+                           QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET,
+                           expert_id.GetQnnTensor(), std::move(encodings)));
+  auto& mux = ops.emplace_back(GetUniqueOpName(QNN_OP_ELEMENT_WISE_MUX),
+                               QNN_OP_ELEMENT_WISE_MUX, QnnOpCode::kUnknown);
+  mux.AddInputTensor(expert_id);
+  for (const auto& expert_weight : weights) {
+    mux.AddInputTensor(expert_weight);
+  }
+  mux.AddOutputTensor(weight);
+  return weight;
+}
+
+TensorWrapper& ProjectMoeConv(TensorPool& tensor_pool,
+                              std::vector<OpWrapper>& ops,
+                              TensorWrapper& activation, TensorWrapper& weight,
+                              TensorWrapper& stride_and_dilation,
+                              TensorWrapper& padding) {
+  auto& output = tensor_pool.CreateNativeTensor(
+      QNN_DATATYPE_FLOAT_16, {}, {1, 1, 1, weight.GetDimension(3)});
+  auto& conv = CreateOpWrapper(ops, QNN_OP_CONV_2D);
+  conv.AddInputTensor(activation);
+  conv.AddInputTensor(weight);
+  conv.AddOutputTensor(output);
+  conv.AddTensorParam(QNN_OP_CONV_2D_PARAM_STRIDE, stride_and_dilation);
+  conv.AddTensorParam(QNN_OP_CONV_2D_PARAM_DILATION, stride_and_dilation);
+  conv.AddTensorParam(QNN_OP_CONV_2D_PARAM_PAD_AMOUNT, padding);
+  return output;
+}
+#endif
+
+std::optional<std::uint32_t> ValidateMoeInputs(
+    const std::vector<TensorWrapperRef>& inputs,
     const std::vector<TensorWrapperRef>& outputs, std::int32_t num_experts,
     std::int32_t num_active_experts) {
   if (inputs.size() != 7 || outputs.size() != 1 || num_experts <= 0 ||
@@ -103,14 +212,14 @@ std::vector<OpWrapper> BuildMoeSelectOp(
         inputs.size(), outputs.size(), num_active_experts, num_experts);
     return {};
   }
-  auto& hidden = inputs[0].get();
+  const auto& hidden = inputs[0].get();
   const auto& scores = inputs[1].get();
   const auto& ids = inputs[2].get();
   const auto& gate_bank = inputs[3].get();
   const auto& up_bank = inputs[4].get();
   const auto& down_bank = inputs[5].get();
   const auto& expert_scale = inputs[6].get();
-  auto& output = outputs[0].get();
+  const auto& output = outputs[0].get();
   if (!hidden.IsF32() || !scores.IsF32() || !expert_scale.IsF32() ||
       !output.IsF32() || ids.GetDataType() != QNN_DATATYPE_INT_32) {
     QNN_LOG_ERROR(
@@ -119,6 +228,9 @@ std::vector<OpWrapper> BuildMoeSelectOp(
     return {};
   }
   const auto& input_shape = hidden.GetDimensions();
+  if (input_shape.empty()) {
+    return {};
+  }
   const auto model_dim = input_shape.back();
 
   // Routing shares the activation prefix, with top-k slots on the last axis.
@@ -155,26 +267,46 @@ std::vector<OpWrapper> BuildMoeSelectOp(
     return {};
   }
 
-  const auto scales = expert_scale.GetTensorData<float>();
+  return ffn_width;
+}
+
+}  // namespace
+
+std::vector<OpWrapper> BuildMoeSelectOp(
+    TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
+    const std::vector<TensorWrapperRef>& outputs, std::int32_t num_experts,
+    std::int32_t num_active_experts) {
+  const auto ffn_width =
+      ValidateMoeInputs(inputs, outputs, num_experts, num_active_experts);
+  if (!ffn_width) {
+    return {};
+  }
+  auto& hidden = inputs[0].get();
+  const auto& scores = inputs[1].get();
+  const auto& ids = inputs[2].get();
+  auto& output = outputs[0].get();
+  const auto& input_shape = hidden.GetDimensions();
+  const auto& route_shape = ids.GetDimensions();
+  const auto scales = inputs[6].get().GetTensorData<float>();
   if (!scales) {
     return {};
   }
 
-  auto gate_weights = SplitExpertWeights(tensor_pool, gate_bank);
+  auto gate_weights = SplitExpertWeights(tensor_pool, inputs[3]);
   if (gate_weights.empty()) {
     return {};
   }
-  auto up_weights = SplitExpertWeights(tensor_pool, up_bank);
+  auto up_weights = SplitExpertWeights(tensor_pool, inputs[4]);
   if (up_weights.empty()) {
     return {};
   }
-  auto down_weights = SplitExpertWeights(tensor_pool, down_bank);
+  auto down_weights = SplitExpertWeights(tensor_pool, inputs[5]);
   if (down_weights.empty()) {
     return {};
   }
 
   auto ffn_shape = input_shape;
-  ffn_shape.back() = ffn_width;
+  ffn_shape.back() = *ffn_width;
   auto score_shape = input_shape;
   score_shape.back() = 1;
   std::vector<OpWrapper> ops;
@@ -253,6 +385,112 @@ std::vector<OpWrapper> BuildMoeSelectOp(
     }
   }
   return ops;
+}
+
+std::vector<OpWrapper> BuildMoeMuxOp(
+    TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
+    const std::vector<TensorWrapperRef>& outputs, std::int32_t num_experts,
+    std::int32_t num_active_experts) {
+#if defined(QNN_OP_ELEMENT_WISE_MUX) && defined(QNN_ARRAYOF_INIT)
+  const auto ffn_width =
+      ValidateMoeInputs(inputs, outputs, num_experts, num_active_experts);
+  if (!ffn_width) {
+    return {};
+  }
+  auto& hidden = inputs[0].get();
+  const auto& shape = hidden.GetDimensions();
+  if (!std::all_of(shape.begin(), shape.end() - 1,
+                   [](auto dim) { return dim == 1; })) {
+    QNN_LOG_ERROR("MoE weight mux currently requires a single routed token.");
+    return {};
+  }
+  const auto top_k = static_cast<std::uint32_t>(num_active_experts);
+  const auto scales = inputs[6].get().GetTensorData<float>();
+  if (!scales) {
+    return {};
+  }
+  const auto gate_weights = SplitConvExpertWeights(tensor_pool, inputs[3]);
+  const auto up_weights = SplitConvExpertWeights(tensor_pool, inputs[4]);
+  const auto down_weights = SplitConvExpertWeights(tensor_pool, inputs[5]);
+  if (gate_weights.empty() || up_weights.empty() || down_weights.empty()) {
+    return {};
+  }
+
+  std::vector<OpWrapper> ops;
+  auto& ids = tensor_pool.CreateNativeTensor(QNN_DATATYPE_INT_32, {}, {top_k});
+  auto& scores =
+      tensor_pool.CreateNativeTensor(QNN_DATATYPE_FLOAT_32, {}, {top_k});
+  ops.emplace_back(CreateReshapeOp(inputs[2], ids));
+  ops.emplace_back(CreateReshapeOp(inputs[1], scores));
+  auto& scale_table = tensor_pool.CreateStaticTensor(
+      QNN_DATATYPE_FLOAT_32, {}, {static_cast<std::uint32_t>(num_experts)},
+      scales->size() * sizeof(float), scales->data());
+
+  const std::array<std::uint32_t, 2> unit{1, 1};
+  const std::array<std::uint32_t, 4> zero_padding{};
+  auto& stride_and_dilation = tensor_pool.CreateStaticTensor(
+      QNN_DATATYPE_UINT_32, {}, {2}, sizeof(unit), unit.data());
+  auto& padding = tensor_pool.CreateStaticTensor(
+      QNN_DATATYPE_UINT_32, {}, {2, 2}, sizeof(zero_padding),
+      zero_padding.data());
+  auto& hidden_f16 = tensor_pool.CreateNativeTensor(
+      QNN_DATATYPE_FLOAT_16, {}, {1, 1, 1, shape.back()});
+  auto& hidden_nhwc = tensor_pool.CloneNativeTensorFrom(
+      hidden, hidden_f16.GetDimensions());
+  ops.emplace_back(CreateReshapeOp(hidden, hidden_nhwc));
+  ops.emplace_back(CreateCastOp(hidden_nhwc, hidden_f16));
+
+  auto& output = outputs[0].get();
+  TensorWrapper* sum = nullptr;
+  for (std::int32_t slot = 0; slot < num_active_experts; ++slot) {
+    auto& index = tensor_pool.CreateStaticTensor(QNN_DATATYPE_INT_32, {}, {1},
+                                                  sizeof(slot), &slot);
+    auto& expert_id =
+        tensor_pool.CreateNativeTensor(QNN_DATATYPE_INT_32, {}, {1});
+    ops.emplace_back(CreateGatherOp(ids, index, expert_id, 0));
+    auto& gate_weight = MuxExpertWeight(tensor_pool, ops, expert_id, gate_weights);
+    auto& up_weight = MuxExpertWeight(tensor_pool, ops, expert_id, up_weights);
+    auto& down_weight = MuxExpertWeight(tensor_pool, ops, expert_id, down_weights);
+    auto& gate = ProjectMoeConv(tensor_pool, ops, hidden_f16, gate_weight,
+                                stride_and_dilation, padding);
+    auto& up = ProjectMoeConv(tensor_pool, ops, hidden_f16, up_weight,
+                              stride_and_dilation, padding);
+    auto& activated = tensor_pool.CloneNativeTensorFrom(gate);
+    auto gelu_ops = BuildGeluOp(tensor_pool, {gate}, {activated});
+    std::move(gelu_ops.begin(), gelu_ops.end(), std::back_inserter(ops));
+    auto& mid = tensor_pool.CloneNativeTensorFrom(up);
+    ops.emplace_back(CreateElementWiseMulOp(activated, up, mid));
+    auto& down_f16 = ProjectMoeConv(tensor_pool, ops, mid, down_weight,
+                                     stride_and_dilation, padding);
+    auto& down_nhwc = tensor_pool.CloneNativeTensorFrom(hidden_nhwc);
+    auto& down = tensor_pool.CloneNativeTensorFrom(hidden);
+    ops.emplace_back(CreateCastOp(down_f16, down_nhwc));
+    ops.emplace_back(CreateReshapeOp(down_nhwc, down));
+
+    auto& scale = tensor_pool.CreateNativeTensor(QNN_DATATYPE_FLOAT_32, {}, {1});
+    auto& score = tensor_pool.CloneNativeTensorFrom(scale);
+    auto& coefficient = tensor_pool.CloneNativeTensorFrom(scale);
+    ops.emplace_back(CreateGatherOp(scale_table, expert_id, scale, 0));
+    ops.emplace_back(CreateGatherOp(scores, index, score, 0));
+    ops.emplace_back(CreateElementWiseMulOp(scale, score, coefficient));
+    auto& weighted =
+        top_k == 1 ? output : tensor_pool.CloneNativeTensorFrom(hidden);
+    ops.emplace_back(CreateElementWiseMulOp(down, coefficient, weighted));
+    if (sum == nullptr) {
+      sum = &weighted;
+    } else {
+      auto& next = slot == num_active_experts - 1
+                       ? output
+                       : tensor_pool.CloneNativeTensorFrom(hidden);
+      ops.emplace_back(CreateElementWiseAddOp(*sum, weighted, next));
+      sum = &next;
+    }
+  }
+  return ops;
+#else
+  QNN_LOG_ERROR("This QNN SDK lacks ElementWiseMux or ARRAY_OF quantization.");
+  return {};
+#endif
 }
 
 }  // namespace qnn

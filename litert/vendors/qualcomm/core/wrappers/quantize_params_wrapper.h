@@ -191,10 +191,29 @@ class BwBlockMappedQuantizeParamsWrapper final {
   Qnn_BwBlockMapped_t encoding_ = QNN_BW_BLOCK_MAPPED_ENCODING_INIT;
 };
 
+#ifdef QNN_ARRAYOF_INIT
+class ArrayOfQuantizeParamsWrapper final {
+ public:
+  ArrayOfQuantizeParamsWrapper(Qnn_QuantizationEncoding_t encoding,
+                               Qnn_Tensor_t& index,
+                               std::vector<Qnn_QuantizeParams_t*> elements);
+
+  bool operator==(const ArrayOfQuantizeParamsWrapper& other) const;
+  void CloneTo(Qnn_QuantizeParams_t& dst);
+
+ private:
+  std::vector<Qnn_QuantizeParams_t*> elements_;
+  Qnn_ArrayOf_t encoding_ = QNN_ARRAYOF_INIT;
+};
+#endif
+
 using QuantizeParamsWrapperVariant = std::variant<
     UndefinedQuantizeParamsWrapper, ScaleOffsetQuantizeParamsWrapper,
     AxisScaleOffsetQuantizeParamsWrapper,
     BwAxisScaleOffsetQuantizeParamsWrapper, BwScaleOffsetQuantizeParamsWrapper,
+#ifdef QNN_ARRAYOF_INIT
+    ArrayOfQuantizeParamsWrapper,
+#endif
     BwBlockMappedQuantizeParamsWrapper>;
 
 }  // namespace qnn
